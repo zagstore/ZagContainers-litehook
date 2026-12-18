@@ -21,55 +21,6 @@
 #include <ptrauth.h>
 #include <sys/mman.h>
 
-#if __arm64__
-#define _COMM_PAGE_START_ADDRESS (0x0000000FFFFFC000ULL)
-#define _COMM_PAGE_TPRO_WRITE_ENABLE (_COMM_PAGE_START_ADDRESS + 0x0D0)
-#define _COMM_PAGE_TPRO_WRITE_DISABLE (_COMM_PAGE_START_ADDRESS + 0x0D8)
-
-bool os_tpro_is_supported(void)
-{
-	if (*(uint64_t*)_COMM_PAGE_TPRO_WRITE_ENABLE) {
-		return true;
-	}
-	return false;
-}
-
-__attribute__((naked)) bool os_thread_self_tpro_is_writeable(void)
-{
-	__asm__ __volatile__ (
-		"mrs             x0, s3_6_c15_c1_5\n"
-		"ubfx            x0, x0, #0x24, #1;\n"
-		"ret\n"
-	);
-}
-
-void os_thread_self_restrict_tpro_to_rw(void)
-{
-	__asm__ __volatile__ (
-		"mov x0, %0\n"
-		"ldr x0, [x0]\n"
-		"msr s3_6_c15_c1_5, x0\n"
-		"isb sy\n"
-		:: "r" (_COMM_PAGE_TPRO_WRITE_ENABLE)
-		: "memory", "x0"
-	);
-	return;
-}
-
-void os_thread_self_restrict_tpro_to_ro(void)
-{
-	__asm__ __volatile__ (
-		"mov x0, %0\n"
-		"ldr x0, [x0]\n"
-		"msr s3_6_c15_c1_5, x0\n"
-		"isb sy\n"
-		:: "r" (_COMM_PAGE_TPRO_WRITE_DISABLE)
-		: "memory", "x0"
-	);
-	return;
-}
-#endif
-
 size_t _lth_fstrlen(FILE *f)
 {
 	size_t sz = 0;
@@ -154,7 +105,10 @@ kern_return_t litehook_hook_function(void *source, void *target)
 	uint32_t hookSize = 5 * sizeof(uint32_t);
 
 	kr = litehook_protect((vm_address_t)toHook, hookSize);
-	if (kr != KERN_SUCCESS) return kr;
+	if (kr != KERN_SUCCESS) {
+		fprintf(stderr, "[litehook] failed to restore executable protection after hook (%d)\n", kr);
+		abort();
+	}
 
 	sys_icache_invalidate(toHook, hookSize);
 
@@ -460,27 +414,22 @@ void _litehook_rebind_symbol_in_section(const mach_header_u *targetHeader, secti
 		if (auth) symbolPointer = ptrauth_strip(ptrauth_auth_function(symbolPointers[i], ptrauth_key_function_pointer, &symbolPointers[i]), ptrauth_key_function_pointer);
 
 		if (symbolPointer == replacee) {
-#if __arm64__
-			bool needsTPRORevert = false;
-			if (os_tpro_is_supported()) {
-				if (!os_thread_self_tpro_is_writeable()) {
-					os_thread_self_restrict_tpro_to_rw();
-					needsTPRORevert = true;
-				}
+			kern_return_t protection = litehook_unprotect((vm_address_t)&symbolPointers[i], sizeof(void *));
+			if (protection != KERN_SUCCESS) {
+				fprintf(stderr, "[litehook] denied symbol pointer update (%d)\n", protection);
+				continue;
 			}
-#endif
-			litehook_unprotect((vm_address_t)&symbolPointers[i], sizeof(void *));
 			if (auth) { 
 				symbolPointers[i] = ptrauth_auth_and_resign(replacement, ptrauth_key_function_pointer, 0, ptrauth_key_process_independent_code, &symbolPointers[i]);
 			}
 			else {
 				symbolPointers[i] = ptrauth_strip(replacement, ptrauth_key_function_pointer);
 			}
-#if __arm64__
-			if (needsTPRORevert) {
-				os_thread_self_restrict_tpro_to_ro();
+			protection = litehook_protect((vm_address_t)&symbolPointers[i], sizeof(void *));
+			if (protection != KERN_SUCCESS) {
+				fprintf(stderr, "[litehook] failed to restore symbol pointer protection (%d)\n", protection);
+				abort();
 			}
-#endif
 		}
 	}
 }
