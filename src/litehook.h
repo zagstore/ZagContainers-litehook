@@ -24,6 +24,17 @@ void *litehook_find_symbol_file(const mach_header_u *header, const char *symbolN
 void *litehook_find_dsc_symbol(const char *imagePath, const char *symbolName);
 kern_return_t litehook_hook_function(void *source, void *target);
 
+/// Symbol pointer updates that could not be applied (protection unreadable or
+/// the page could not be made writable, e.g. TPRO). Such a hook is missing for
+/// that image; callers that require their hooks must refuse to continue.
+uint32_t litehook_denied_update_count(void);
+kern_return_t litehook_last_denied_result(void);
+const char *litehook_last_denied_section(void);
+/// Called synchronously after each denied update (including global rebinds
+/// applied to images loaded later). Must be async-signal-safe in spirit: no
+/// allocation-heavy work, as it can run inside dyld's add-image callback.
+void litehook_set_denied_update_handler(void (*handler)(uint32_t count));
+
 #define LITEHOOK_REBIND_GLOBAL NULL
 void litehook_rebind_symbol(const mach_header_u *targetHeader, void *replacee, void *replacement, bool (*exceptionFilter)(const mach_header_u *header));
 

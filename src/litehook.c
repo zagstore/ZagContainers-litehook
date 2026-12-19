@@ -392,6 +392,39 @@ end:
 	return symbol;
 }
 
+static volatile uint32_t gDeniedUpdateCount = 0;
+static volatile kern_return_t gLastDeniedResult = KERN_SUCCESS;
+static char gLastDeniedSection[40] = "";
+static void (*gDeniedUpdateHandler)(uint32_t count) = NULL;
+
+static void _litehook_record_denied_update(kern_return_t result, const char *segname, const char *sectname)
+{
+	gLastDeniedResult = result;
+	snprintf(gLastDeniedSection, sizeof(gLastDeniedSection), "%s,%s", segname, sectname);
+	uint32_t count = __atomic_add_fetch(&gDeniedUpdateCount, 1, __ATOMIC_SEQ_CST);
+	if (gDeniedUpdateHandler) gDeniedUpdateHandler(count);
+}
+
+uint32_t litehook_denied_update_count(void) { return __atomic_load_n(&gDeniedUpdateCount, __ATOMIC_SEQ_CST); }
+kern_return_t litehook_last_denied_result(void) { return gLastDeniedResult; }
+const char *litehook_last_denied_section(void) { return gLastDeniedSection; }
+void litehook_set_denied_update_handler(void (*handler)(uint32_t count)) { gDeniedUpdateHandler = handler; }
+
+static kern_return_t _litehook_query_protection(vm_address_t address, vm_prot_t *protection)
+{
+	vm_address_t regionAddress = address;
+	vm_size_t regionSize = 0;
+	vm_region_basic_info_data_64_t info;
+	mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+	mach_port_t object = MACH_PORT_NULL;
+	kern_return_t kr = vm_region_64(mach_task_self(), &regionAddress, &regionSize, VM_REGION_BASIC_INFO_64,
+	                                (vm_region_info_t)&info, &count, &object);
+	if (kr != KERN_SUCCESS) return kr;
+	if (regionAddress > address) return KERN_INVALID_ADDRESS;   // address not mapped
+	*protection = info.protection;
+	return KERN_SUCCESS;
+}
+
 void _litehook_rebind_symbol_in_section(const mach_header_u *targetHeader, section_u *section, void *replacee, void *replacement)
 {
 	char segname[sizeof(section->segname)+1];
@@ -414,8 +447,20 @@ void _litehook_rebind_symbol_in_section(const mach_header_u *targetHeader, secti
 		if (auth) symbolPointer = ptrauth_strip(ptrauth_auth_function(symbolPointers[i], ptrauth_key_function_pointer, &symbolPointers[i]), ptrauth_key_function_pointer);
 
 		if (symbolPointer == replacee) {
-			kern_return_t protection = litehook_unprotect((vm_address_t)&symbolPointers[i], sizeof(void *));
+			// Symbol pointers live in data segments (__DATA_CONST, __AUTH_CONST,
+			// __DATA) whose maximum protection is rw-. Restore exactly the
+			// page's original protection; never request execute on data.
+			vm_prot_t originalProtection = 0;
+			kern_return_t protection = _litehook_query_protection((vm_address_t)&symbolPointers[i], &originalProtection);
 			if (protection != KERN_SUCCESS) {
+				_litehook_record_denied_update(protection, segname, sectname);
+				fprintf(stderr, "[litehook] could not read symbol pointer protection (%d)\n", protection);
+				continue;
+			}
+			protection = litehook_unprotect((vm_address_t)&symbolPointers[i], sizeof(void *));
+			if (protection != KERN_SUCCESS) {
+				// e.g. TPRO-protected or otherwise immutable: not circumvented.
+				_litehook_record_denied_update(protection, segname, sectname);
 				fprintf(stderr, "[litehook] denied symbol pointer update (%d)\n", protection);
 				continue;
 			}
@@ -425,7 +470,8 @@ void _litehook_rebind_symbol_in_section(const mach_header_u *targetHeader, secti
 			else {
 				symbolPointers[i] = ptrauth_strip(replacement, ptrauth_key_function_pointer);
 			}
-			protection = litehook_protect((vm_address_t)&symbolPointers[i], sizeof(void *));
+			protection = litehook_vm_protect(mach_task_self(), (vm_address_t)&symbolPointers[i], sizeof(void *), false,
+			                                 originalProtection & (VM_PROT_READ | VM_PROT_WRITE));
 			if (protection != KERN_SUCCESS) {
 				fprintf(stderr, "[litehook] failed to restore symbol pointer protection (%d)\n", protection);
 				abort();
